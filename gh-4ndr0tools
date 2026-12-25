@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# gh-4ndr0tools v8.1.0 — CLI helper for github.com/4ndr0666/userscripts
+# gh-4ndr0tools v8.2.0 — CLI helper for github.com/4ndr0666/userscripts
 # Pure-4ndr0neering: src/-first edits, semver bumps, superset checks, & gates.
 # ---------------------------------------------------------------------------
 
@@ -285,7 +285,7 @@ cmd_check() {
         info "Running live browser smoke suite (npm run smoke:browser)..."
         npm run smoke:browser
         info "Running measured performance gate (npm run perf)..."
-        npm run perf
+        run_perf_gate 0
         info "Running 4ndr0_validate.py contract certification..."
         python3 scripts/4ndr0_validate.py --root . --convergence-contract contract.json --execute-checks --require-full-certification
     fi
@@ -336,6 +336,47 @@ src = lines.join('\n');
 fs.writeFileSync(invPath, src, 'utf8');
 console.log(`[4ndr0tools] Registered "${kw}" under family "${family}" in tools/inventory.mjs`);
 NODE
+}
+
+run_perf_gate() {
+    local interactive="${1:-0}"
+    local rc=0
+    if npm run perf; then
+        return 0
+    else
+        rc=$?
+    fi
+
+    local status="" summary=""
+    if [[ -f /tmp/4ndr0-perf-result.json ]]; then
+        status="$(python3 -c 'import json; d=json.load(open("/tmp/4ndr0-perf-result.json")); print(d.get("status",""))' 2>/dev/null || true)"
+        summary="$(python3 -c 'import json; d=json.load(open("/tmp/4ndr0-perf-result.json")); m=d.get("metrics") or {}; print(f"base={m.get("baseline_median_ms",0):.1f}ms cand={m.get("candidate_median_ms",0):.1f}ms ci95={m.get("paired_bootstrap_ci95")}")' 2>/dev/null || true)"
+    fi
+
+    if [[ "$status" == "UNVERIFIED_NOISE" ]]; then
+        warn "Perf gate returned UNVERIFIED_NOISE ($summary) — host jitter, not regression. Retrying once..."
+        if npm run perf; then
+            info "Perf gate passed on retry."
+            return 0
+        else
+            rc=$?
+        fi
+        status="$(python3 -c 'import json; d=json.load(open("/tmp/4ndr0-perf-result.json")); print(d.get("status",""))' 2>/dev/null || true)"
+        summary="$(python3 -c 'import json; d=json.load(open("/tmp/4ndr0-perf-result.json")); m=d.get("metrics") or {}; print(f"base={m.get("baseline_median_ms",0):.1f}ms cand={m.get("candidate_median_ms",0):.1f}ms ci95={m.get("paired_bootstrap_ci95")}")' 2>/dev/null || true)"
+        if [[ "$status" == "UNVERIFIED_NOISE" && "$interactive" == "1" ]]; then
+            warn "Perf gate still UNVERIFIED_NOISE after retry ($summary)."
+            local p_ans=""
+            if [[ -t 0 ]]; then
+                read -r -p "Proceed past noisy perf gate (not a regression)? [y/N] " p_ans
+            elif [[ -r /dev/tty ]]; then
+                read -r -p "Proceed past noisy perf gate (not a regression)? [y/N] " p_ans < /dev/tty
+            fi
+            [[ "$p_ans" =~ ^[Yy]$ ]] && return 0
+            die "Aborted on UNVERIFIED_NOISE perf gate."
+        fi
+    fi
+
+    die "Perf gate failed (status=${status:-rc=$rc}${summary:+ | $summary})."
 }
 
 cmd_perf() {
@@ -406,7 +447,11 @@ cmd_ship() {
     cmd_status
     guard_no_stray_src_artifacts
     info "Running fail-closed check before commit..."
-    npm run check && python3 scripts/4ndr0_validate.py --root . --convergence-contract contract.json && npm test && npm run smoke:browser && npm run perf
+    npm run check || die "Ship blocked: npm run check failed."
+    python3 scripts/4ndr0_validate.py --root . --convergence-contract contract.json || die "Ship blocked: 4ndr0_validate.py failed."
+    npm test || die "Ship blocked: npm test failed."
+    npm run smoke:browser || die "Ship blocked: npm run smoke:browser failed."
+    run_perf_gate 1
 
     [[ -n "$(git status --porcelain)" ]] || die "Nothing to commit — working tree is clean."
 
